@@ -1,0 +1,90 @@
+#include <Arduino.h>
+#include <micro_ros_platformio.h>
+#include <rcl/rcl.h>
+#include <rclc/rclc.h>
+#include <rclc/executor.h>
+#include <geometry_msgs/msg/vector3.h>
+
+rclc_support_t support;
+rcl_node_t node;
+rcl_subscription_t subscriber;
+rclc_executor_t executor;
+geometry_msgs__msg__Vector3 msg;
+
+#define RCCHECK(fn) { rcl_ret_t temp_rc = fn; if((temp_rc != RCL_RET_OK)){while(1){};}}
+#define RCSOFTCHECK(fn) { rcl_ret_t temp_rc = fn; if((temp_rc != RCL_RET_OK)){}}
+
+/* * 厂家提供的总线舵机控制核心函数，已重构为使用 Serial2
+ * id：舵机ID (1, 2, 3...)
+ * value：位置值（96~4000）[cite: 4, 5]
+ * time：运行时间 (0 代表全速跟随) 
+ */
+void bus_servo_control(int id, int value, int time) {
+    uint8_t data[11];
+    data[0] = 0xff;
+    data[1] = 0xff;                      // 帧头 
+    data[2] = id & 0xff;                 // 舵机 ID
+    data[3] = 0x07;                      // 数据长度
+    data[4] = 0x03;                      // 写入命令
+    data[5] = 0x2a;                      // 地址 [cite: 4]
+    
+    // 安全限位，严格遵守厂家边界 [cite: 4, 5]
+    if (value > 4000) value = 4000;
+    else if (value < 96) value = 96;
+    
+    data[6] = (value >> 8) & 0xff;       // 位置高八位 [cite: 6]
+    data[7] = value & 0xff;              // 位置低八位
+    data[8] = (time >> 8) & 0xff;        // 时间高八位 [cite: 7]
+    data[9] = time & 0xff;               // 时间低八位
+    
+    // 计算校验和：取反(ID+长度+命令+地址+参数)的低8位 [cite: 8]
+    data[10] = (~(data[2] + data[3] + data[4] + data[5] + 
+                  data[6] + data[7] + data[8] + data[9])) & 0xff;
+                  
+    // ⚠️ 关键修改：必须使用 Serial2，绝对不能用 Serial！
+    Serial2.write(data, 11);
+}
+
+// 订阅回调函数：收到 Ubuntu 降维后的弧度数据时触发
+void subscription_callback(const void * msgin) {
+  const geometry_msgs__msg__Vector3 * msg = (const geometry_msgs__msg__Vector3 *)msgin;
+  
+  // 核心映射算法：RViz 传来的是弧度 (-1.57 到 +1.57 即 -90° 到 +90°)
+  // 我们需要把它映射到总线舵机的脉宽范围 (96 ~ 4000) [cite: 4, 5]
+  // 假设 2048 是中位 (0度)，这里采用线性映射函数 map()
+  // 注意：你需要根据实际机械臂安装的角度，微调这里的 96 和 4000 的方向
+  int val1 = map(msg->x * 57.2958, -90, 90, 96, 4000);
+  int val2 = map(msg->y * 57.2958, -90, 90, 96, 4000);
+  int val3 = map(msg->z * 57.2958, -90, 90, 96, 4000);
+
+  // 下发控制指令：ID, 目标脉宽, 运动时间(这里设为0让舵机以最快速度响应ROS的轨迹插补)
+  bus_servo_control(1, val1, 0);
+  bus_servo_control(2, val2, 0);
+  bus_servo_control(3, val3, 0);
+}
+
+void setup() {
+  // 1. micro-ROS 与 Ubuntu 通信的硬件串口 (USB)
+  Serial.begin(115200);
+  set_microros_serial_transports(Serial);
+  
+  // 2. ⚠️ 专属总线舵机的硬件串口2 (TX=17, RX=16) 厂家波特率为115200 [cite: 33, 49]
+  Serial2.begin(115200, SERIAL_8N1, 16, 17);
+
+  delay(2000);
+
+  rcl_allocator_t allocator = rcl_get_default_allocator();
+  RCCHECK(rclc_support_init(&support, 0, NULL, &allocator));
+  RCCHECK(rclc_node_init_default(&node, "esp32_arm_node", "", &support));
+
+  RCCHECK(rclc_subscription_init_default(
+    &subscriber, &node, ROSIDL_GET_MSG_TYPE_SUPPORT(geometry_msgs, msg, Vector3), "servo_cmds"));
+
+  RCCHECK(rclc_executor_init(&executor, &support.context, 1, &allocator));
+  RCCHECK(rclc_executor_add_subscription(&executor, &subscriber, &msg, &subscription_callback, ON_NEW_DATA));
+}
+
+void loop() {
+  RCCHECK(rclc_executor_spin_some(&executor, RCL_MS_TO_NS(10)));
+  delay(10);
+}

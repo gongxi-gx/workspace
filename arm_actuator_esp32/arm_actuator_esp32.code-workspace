@@ -1,0 +1,12 @@
+{
+	"folders": [
+		{
+			"path": "."
+		},
+		{
+			"name": "ps2_remote_control",
+			"path": "../文档/PlatformIO/Projects/ps2_remote_control"
+		}
+	],
+	"settings": {}
+}
